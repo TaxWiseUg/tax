@@ -50,11 +50,16 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshUser })
 
       if (data.link) {
         // Redirect to Flutterwave checkout page or simulated checkout URL
-        window.location.href = data.link;
+        window.location.assign(data.link);
       }
-    } catch (err: any) {
+    } catch (err) {
       console.error("Payment setup error:", err);
-      setPaymentMessage(err?.message || "Failed to initiate payment gateway. Please try again.");
+      const message = err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "Failed to initiate payment gateway. Please try again.";
+      setPaymentMessage(message);
     } finally {
       setLoadingPlan(null);
     }
