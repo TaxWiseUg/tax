@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { sendEmail, getSubscriptionEmailHtml } from "@/lib/resend";
 
+const isProduction = process.env.PESAPAL_ENV === "production";
+const PESAPAL_BASE_URL = isProduction
+  ? "https://pay.pesapal.com/v3/api"
+  : "https://cybqa.pesapal.com/pesapalv3/api";
+
 // Helper to get Supabase Admin client dynamically at request time
 function getSupabaseAdmin() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -12,54 +17,150 @@ function getSupabaseAdmin() {
   return createClient(url, serviceKey);
 }
 
+// Authenticate with PesaPal and get Bearer Token
+async function getPesapalToken(): Promise<string> {
+  const consumerKey = process.env.PESAPAL_CONSUMER_KEY || "";
+  const consumerSecret = process.env.PESAPAL_CONSUMER_SECRET || "";
+
+  if (!consumerKey || !consumerSecret) {
+    throw new Error("PesaPal Consumer Key or Consumer Secret is missing.");
+  }
+
+  const response = await fetch(`${PESAPAL_BASE_URL}/Auth/RequestToken`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      consumer_key: consumerKey,
+      consumer_secret: consumerSecret,
+    }),
+  });
+
+  const data = await response.json();
+  if (!response.ok || !data.token) {
+    throw new Error(`Failed to authenticate with PesaPal: ${data.message || response.statusText}`);
+  }
+
+  return data.token;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const supabaseAdmin = getSupabaseAdmin();
-    const signature = req.headers.get("verif-hash");
-    const localHash = process.env.FLUTTERWAVE_WEBHOOK_HASH || "";
+    const searchParams = req.nextUrl.searchParams;
+    let orderTrackingId = searchParams.get("OrderTrackingId") || searchParams.get("ordertrackingid");
+    let merchantReference = searchParams.get("OrderMerchantReference") || searchParams.get("ordermerchantreference");
+    let notificationType = searchParams.get("OrderNotificationType") || searchParams.get("ordernotificationtype");
 
-    // 1. Verify Webhook Signature Authenticity
-    if (localHash && signature !== localHash) {
-      console.warn("Invalid webhook hash signature received.");
-      return NextResponse.json({ error: "Unauthorized webhook verification hash." }, { status: 401 });
+    // Check request body in case parameters are sent in a POST JSON body
+    try {
+      const body = await req.json();
+      if (body) {
+        orderTrackingId = orderTrackingId || body.OrderTrackingId || body.orderTrackingId;
+        merchantReference = merchantReference || body.OrderMerchantReference || body.orderMerchantReference;
+        notificationType = notificationType || body.OrderNotificationType || body.orderNotificationType;
+      }
+    } catch (e) {
+      // Body may not be parsed as JSON or might be empty, which is normal for standard Webhook pings
     }
 
-    const payload = await req.json();
-    const event = payload.event;
-    const data = payload.data;
-
-    // We respond 200 OK immediately for events we don't care about, or if data is empty
-    if (event !== "charge.completed" || !data || data.status !== "successful") {
-      return NextResponse.json({ received: true });
+    if (!orderTrackingId) {
+      console.error("PesaPal Webhook: Missing orderTrackingId.");
+      return NextResponse.json({ error: "Missing orderTrackingId parameter" }, { status: 400 });
     }
 
-    // 2. Extract transaction parameters
-    const txRef = data.tx_ref; // format: taxwise-sub-{userId}-{timestamp}
-    const flwId = data.id;
-    const amount = data.amount;
-    const currency = data.currency;
+    const consumerKey = process.env.PESAPAL_CONSUMER_KEY || "";
+    const consumerSecret = process.env.PESAPAL_CONSUMER_SECRET || "";
 
-    // Check if the currency matches UGX
-    if (currency !== "UGX") {
-      console.error(`Received webhook payment in invalid currency: ${currency}`);
-      return NextResponse.json({ error: "Invalid currency code" }, { status: 400 });
+    const isSimulation =
+      !consumerKey ||
+      !consumerSecret ||
+      consumerKey.includes("placeholder") ||
+      consumerSecret.includes("placeholder");
+
+    let verifyData: any = null;
+
+    if (isSimulation) {
+      console.warn(`[Webhook Simulation] Mocking validation for Order ID: ${orderTrackingId}`);
+      // Simulate successful payment payload from PesaPal status query
+      verifyData = {
+        payment_status_description: "COMPLETED",
+        amount: 150000,
+        merchant_reference: merchantReference || `taxwise-sub-simulated-professional-${Date.now()}`,
+        payment_method: "Simulated",
+      };
+    } else {
+      // Fetch official status from PesaPal API to prevent spoofing
+      const token = await getPesapalToken();
+      const statusResponse = await fetch(
+        `${PESAPAL_BASE_URL}/Transactions/GetTransactionStatus?orderTrackingId=${orderTrackingId}`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+        }
+      );
+
+      verifyData = await statusResponse.json();
+      if (!statusResponse.ok || !verifyData) {
+        console.error("Failed to query transaction status from PesaPal:", verifyData);
+        return NextResponse.json({ error: "Failed to verify transaction status" }, { status: 502 });
+      }
     }
 
-    // Extract userId and plan from metadata (or parse from tx_ref)
-    const userId = data.meta?.userId || txRef.split("-")[2];
-    const planName = data.meta?.plan || "professional";
+    const paymentStatus = verifyData.payment_status_description || verifyData.status;
+
+    // If transaction is not completed yet, acknowledge receipt of notification but do not award value
+    if (String(paymentStatus).toUpperCase() !== "COMPLETED") {
+      console.log(`PesaPal transaction ${orderTrackingId} is in status: ${paymentStatus}. Acknowledging only.`);
+      return NextResponse.json({
+        orderNotificationType: notificationType || "IPNCHANGE",
+        orderTrackingId,
+        orderMerchantReference: merchantReference || verifyData.merchant_reference,
+        status: 200,
+      });
+    }
+
+    // Process completed transaction
+    const finalRef = merchantReference || verifyData.merchant_reference || "";
+    const refParts = finalRef.split("-");
+    const userId = refParts[2];
+    const planName = refParts[3] || "professional";
+    const amount = verifyData.amount;
 
     if (!userId) {
-      console.error("Could not extract userId from webhook payload:", data);
-      return NextResponse.json({ error: "Invalid transaction reference payload" }, { status: 400 });
+      console.error("PesaPal Webhook: Could not extract user ID from reference:", finalRef);
+      return NextResponse.json({ error: "Invalid merchant reference format" }, { status: 400 });
+    }
+
+    const supabaseAdmin = getSupabaseAdmin();
+
+    // Idempotency check: see if we already processed this order tracking ID
+    const { data: existingSub } = await supabaseAdmin
+      .from("subscriptions")
+      .select("id")
+      .eq("flutterwave_ref", orderTrackingId)
+      .maybeSingle();
+
+    if (existingSub) {
+      console.log(`PesaPal transaction ${orderTrackingId} already processed. Skipping database updates.`);
+      return NextResponse.json({
+        orderNotificationType: notificationType || "IPNCHANGE",
+        orderTrackingId,
+        orderMerchantReference: finalRef,
+        status: 200,
+      });
     }
 
     const startsAt = new Date();
     const expiresAt = new Date();
     expiresAt.setDate(startsAt.getDate() + 30); // 30-day billing cycle
 
-    // 3. Update User Plan & Add Subscription Record (Run in transaction)
-    // Update user profile
+    // Update User Profile Plan
     const { error: userUpdateError } = await supabaseAdmin
       .from("users")
       .update({ plan: planName })
@@ -70,13 +171,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Failed to update user billing profile" }, { status: 500 });
     }
 
-    // Record subscription history
+    // Insert Subscription Record
     const { error: subInsertError } = await supabaseAdmin
       .from("subscriptions")
       .insert({
         user_id: userId,
         plan: planName,
-        flutterwave_ref: String(flwId),
+        flutterwave_ref: orderTrackingId, // Column named flutterwave_ref is reused for PesaPal tracking reference
         status: "active",
         starts_at: startsAt.toISOString(),
         expires_at: expiresAt.toISOString(),
@@ -84,10 +185,9 @@ export async function POST(req: NextRequest) {
 
     if (subInsertError) {
       console.error("DB error writing subscription record in webhook:", subInsertError);
-      // We don't fail the response completely if history logging failed but the user was upgraded
     }
 
-    // 4. Send Confirmation Email to the user
+    // Send confirmation email via Resend
     try {
       const { data: userProfile, error: fetchError } = await supabaseAdmin
         .from("users")
@@ -115,10 +215,17 @@ export async function POST(req: NextRequest) {
       console.error("Failed to send subscription confirmation email:", emailErr);
     }
 
-    console.log(`Successfully processed Flutterwave payment for User ${userId}. Plan upgraded to ${planName}.`);
-    return NextResponse.json({ success: true });
+    console.log(`Successfully processed PesaPal payment for User ${userId}. Plan upgraded to ${planName}.`);
+
+    // Acknowledge webhook back to PesaPal in the correct format
+    return NextResponse.json({
+      orderNotificationType: notificationType || "IPNCHANGE",
+      orderTrackingId,
+      orderMerchantReference: finalRef,
+      status: 200,
+    });
   } catch (error: any) {
-    console.error("Payment Webhook Handler Error:", error);
+    console.error("PesaPal Webhook Handler Error:", error);
     return NextResponse.json({ error: error?.message || "Webhook processing error." }, { status: 500 });
   }
 }
